@@ -12,49 +12,133 @@ on:
         required: true
         type: string
 
-      image_tag:
-        required: false
-        type: string
-        default: latest
-
       dockerfile_path:
         required: false
         type: string
         default: Dockerfile
 
+      deploy_to_gke:
+        required: false
+        type: boolean
+        default: false
+
+      gke_cluster:
+        required: false
+        type: string
+        default: student-cluster
+
+      gke_location:
+        required: false
+        type: string
+        default: us-east4
+
+      gke_namespace:
+        required: false
+        type: string
+        default: employee-app
+
+      deployment_name:
+        required: false
+        type: string
+        default: employee-api
+
+      container_name:
+        required: false
+        type: string
+        default: employee-api
+
     secrets:
-      GHCR_TOKEN:
-        required: true
+      GCP_WIF_PROVIDER:
+        required: false
+      GCP_SERVICE_ACCOUNT:
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
 
 jobs:
-  build-and-push:
+  build-and-deploy:
     runs-on: ubuntu-latest
-
-    permissions:
-      contents: read
-      packages: write
 
     steps:
       - name: Checkout application code
         uses: actions/checkout@v4
 
-      - name: Display application name
-        run: echo "Building ${{ inputs.app_name }}"
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
 
-      - name: Login to GHCR
-        run: |
-          echo "${{ secrets.GHCR_TOKEN }}" | \
-          docker login ghcr.io \
-          -u "${{ github.actor }}" \
-          --password-stdin
+      - name: Install dependencies
+        run: npm ci
 
-      - name: Build Docker image
-        run: |
-          docker build \
-            -f "${{ inputs.dockerfile_path }}" \
-            -t "${{ inputs.image_name }}:${{ inputs.image_tag }}" .
+      - name: Run tests
+        run: npm test
 
-      - name: Push Docker image
+      - name: Create image tag
+        id: version
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ inputs.dockerfile_path }}
+          push: true
+          build-args: |
+            APP_VERSION=${{ steps.version.outputs.tag }}
+          tags: |
+            ${{ inputs.image_name }}:latest
+            ${{ inputs.image_name }}:${{ github.sha }}
+            ${{ inputs.image_name }}:${{ steps.version.outputs.tag }}
+
+      - name: Authenticate to Google Cloud
+        if: inputs.deploy_to_gke
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        if: inputs.deploy_to_gke
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: project-7442e72b-dfba-4b0a-b69
+          install_components: gke-gcloud-auth-plugin
+
+      - name: Get GKE credentials
+        if: inputs.deploy_to_gke
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ inputs.gke_cluster }}
+          location: ${{ inputs.gke_location }}
+          project_id: project-7442e72b-dfba-4b0a-b69
+
+      - name: Deploy to GKE
+        if: inputs.deploy_to_gke
         run: |
-          docker push \
-            "${{ inputs.image_name }}:${{ inputs.image_tag }}"
+          kubectl set image deployment/${{ inputs.deployment_name }} \
+            ${{ inputs.container_name }}=${{ inputs.image_name }}:${{ github.sha }} \
+            -n ${{ inputs.gke_namespace }}
+
+      - name: Verify deployment
+        if: inputs.deploy_to_gke
+        run: |
+          kubectl rollout status deployment/${{ inputs.deployment_name }} \
+            -n ${{ inputs.gke_namespace }} \
+            --timeout=180s
+
+      - name: Verify LoadBalancer service
+        if: inputs.deploy_to_gke
+        run: |
+          kubectl get service -n ${{ inputs.gke_namespace }}
