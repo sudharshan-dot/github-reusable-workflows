@@ -1,0 +1,60 @@
+
+name: Reusable Application CI/CD
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        required: true
+        type: string
+
+      image_name:
+        required: true
+        type: string
+
+      image_tag:
+        required: false
+        type: string
+        default: latest
+
+      dockerfile_path:
+        required: false
+        type: string
+        default: Dockerfile
+
+    secrets:
+      GHCR_TOKEN:
+        required: true
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout application code
+        uses: actions/checkout@v4
+
+      - name: Display application name
+        run: echo "Building ${{ inputs.app_name }}"
+
+      - name: Login to GHCR
+        run: |
+          echo "${{ secrets.GHCR_TOKEN }}" | \
+          docker login ghcr.io \
+          -u "${{ github.actor }}" \
+          --password-stdin
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            -f "${{ inputs.dockerfile_path }}" \
+            -t "${{ inputs.image_name }}:${{ inputs.image_tag }}" .
+
+      - name: Push Docker image
+        run: |
+          docker push \
+            "${{ inputs.image_name }}:${{ inputs.image_tag }}"
